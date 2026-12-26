@@ -1,3 +1,4 @@
+import json
 import re
 import streamlit as st
 import pyrebase
@@ -28,6 +29,63 @@ def is_valid_email(email: str) -> bool:
     return bool(re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email.strip()))
 
 
+def get_friendly_signup_error(err: Exception) -> tuple[str, bool]:
+    """Return a clean, user-friendly message and whether the email already exists."""
+    raw_candidates = [str(err)]
+    if hasattr(err, "strerror") and err.strerror:
+        raw_candidates.append(str(err.strerror))
+
+    error_code = ""
+    for candidate in raw_candidates:
+        if "{" in candidate:
+            try:
+                payload = json.loads(candidate[candidate.index("{"):])
+                msg = payload.get("error", {}).get("message", "")
+                if msg:
+                    error_code = msg.split(":")[0].strip().upper()
+                    break
+            except Exception:
+                pass
+
+    combined = f"{error_code} " + " ".join(raw_candidates).upper()
+
+    if "EMAIL_EXISTS" in combined:
+        return (
+            "This email address is already registered. Please sign in or use another email address.",
+            True,
+        )
+    if "INVALID_EMAIL" in combined:
+        return ("Please enter a valid email address.", False)
+    if "WEAK_PASSWORD" in combined:
+        return (
+            "Your password is too weak. Please choose a stronger password with at least 8 characters.",
+            False,
+        )
+    if "OPERATION_NOT_ALLOWED" in combined:
+        return (
+            "Email and password sign-up is currently unavailable. Please try again later.",
+            False,
+        )
+    if "TOO_MANY_ATTEMPTS_TRY_LATER" in combined:
+        return ("Too many attempts. Please wait a few minutes and try again.", False)
+    if "USER_DISABLED" in combined:
+        return ("This account has been disabled. Please contact support.", False)
+    if "NETWORK" in combined or "CONNECTION" in combined or "TIMEOUT" in combined:
+        return (
+            "Unable to connect right now. Please check your internet connection and try again.",
+            False,
+        )
+    if "API_KEY_INVALID" in combined:
+        return (
+            "Authentication service is temporarily unavailable. Please try again later.",
+            False,
+        )
+    return (
+        "We couldn't create your account right now. Please check your details and try again.",
+        False,
+    )
+
+
 def init_pyrebase():
     if "firebase" not in st.secrets:
         return None, None, "Missing `[firebase]` section in `.streamlit/secrets.toml`."
@@ -56,9 +114,8 @@ with top_r:
 st.markdown(
     """
     <div class="kg-auth-card kg-fade-up">
-        <div class="kg-auth-header">
-            <div class="kg-pill" style="margin-bottom:0.4rem;">✦ Free Account</div>
-            <h1 class="kg-auth-title">Create your account</h1>
+        <div class="kg-auth-header" style="margin-bottom:0;">
+            <h1 class="kg-auth-title" style="margin-top:0;">Create your account</h1>
             <p class="kg-auth-subtitle">Start learning with Gemini AI, flashcards, and cloud history.</p>
         </div>
     </div>
@@ -126,6 +183,7 @@ with st.container(border=True):
     st.markdown("<div style='height:0.35rem;'></div>", unsafe_allow_html=True)
 
     if st.button("Create Account →", type="primary", use_container_width=True, key="signup_submit"):
+        st.session_state["signup_email_exists"] = False
         if fb_error:
             st.error("Cannot sign up until Firebase is configured in `.streamlit/secrets.toml`.")
         elif not name.strip() or not email.strip() or not password or not confirm_password:
@@ -150,11 +208,20 @@ with st.container(border=True):
                     st.session_state["user_uid"] = uid
                     st.session_state["user_name"] = name.strip()
                     st.session_state["user_email"] = email.strip()
+                    st.session_state.pop("signup_email_exists", None)
 
                 st.success("Signup successful! Redirecting to your workspace...")
                 st.switch_page("pages/3_💡_KnowledgeGPT.py")
             except Exception as e:
-                st.error(f"Signup failed: {e}")
+                friendly_msg, is_exists = get_friendly_signup_error(e)
+                st.error(friendly_msg)
+                if is_exists:
+                    st.session_state["signup_email_exists"] = True
+
+    if st.session_state.get("signup_email_exists"):
+        if st.button("Sign In", type="primary", use_container_width=True, key="signup_goto_login"):
+            st.session_state.pop("signup_email_exists", None)
+            st.switch_page("pages/2_🔐_Login.py")
 
 st.markdown("<div style='height:0.5rem;'></div>", unsafe_allow_html=True)
 st.page_link("pages/2_🔐_Login.py", label="Already have an account? Sign in →")

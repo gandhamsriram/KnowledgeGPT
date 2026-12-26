@@ -131,6 +131,6 @@ with st.expander("🔑 Forgot your password?"):
                 st.error(f"Could not send reset email: {e}")
 
 st.markdown("<div style='height:0.4rem;'></div>", unsafe_allow_html=True)
-st.page_link("pages/1_🆕_Signup.py", label="Don't have an account? Create one free →")
+st.page_link("pages/1_🆕_Signup.py", label="Don't have an account? Create an account →")
 
 render_footer()

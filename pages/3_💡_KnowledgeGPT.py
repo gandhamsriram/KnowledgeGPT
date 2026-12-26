@@ -6,6 +6,7 @@ from io import BytesIO
 from pathlib import Path
 from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
 import datetime
+import uuid
 from firebase_admin import credentials, firestore
 from ui_theme import inject_global_css, render_brand, render_footer
 
@@ -92,13 +93,136 @@ def load_summarizer():
     return tokenizer, hf_model
 
 
+# ---------------- Automatic Firestore Chat Helpers ----------------
+def utc_now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def format_timestamp(iso_str: str) -> str:
+    if not iso_str:
+        return ""
+    try:
+        dt = datetime.datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone()
+        return dt.strftime("%b %d, %I:%M %p")
+    except Exception:
+        return iso_str[:16]
+
+
+def generate_chat_title(first_message: str, max_len: int = 40) -> str:
+    cleaned = " ".join(first_message.strip().split())
+    if not cleaned:
+        return "New Conversation"
+    if len(cleaned) <= max_len:
+        return cleaned
+    truncated = cleaned[:max_len].rsplit(" ", 1)[0].rstrip(".,;:!?-")
+    return (truncated or cleaned[:max_len]) + "…"
+
+
+def get_user_chats_ref(firestore_db, uid: str):
+    return firestore_db.collection("users").document(uid).collection("chats")
+
+
+def save_conversation(firestore_db, uid: str, chat_id: str, title: str, messages: list, created_at: str):
+    if firestore_db is None or not uid or not chat_id:
+        return False
+    now_iso = utc_now_iso()
+    try:
+        get_user_chats_ref(firestore_db, uid).document(chat_id).set(
+            {
+                "title": title or "New Conversation",
+                "created_at": created_at or now_iso,
+                "updated_at": now_iso,
+                "messages": messages,
+            }
+        )
+        return True
+    except Exception as e:
+        st.warning(f"Could not sync conversation to Firestore: {e}")
+        return False
+
+
+def load_user_chats(firestore_db, uid: str) -> list[dict]:
+    if firestore_db is None or not uid:
+        return []
+    try:
+        docs = (
+            get_user_chats_ref(firestore_db, uid)
+            .order_by("updated_at", direction=firestore.Query.DESCENDING)
+            .stream()
+        )
+        chats = []
+        for doc in docs:
+            data = doc.to_dict() or {}
+            chats.append(
+                {
+                    "id": doc.id,
+                    "title": data.get("title", "Untitled Chat"),
+                    "created_at": data.get("created_at", ""),
+                    "updated_at": data.get("updated_at", ""),
+                    "messages": data.get("messages", []),
+                }
+            )
+        return chats
+    except Exception as e:
+        st.warning(f"Could not load saved chats: {e}")
+        return []
+
+
+def rename_conversation(firestore_db, uid: str, chat_id: str, new_title: str) -> bool:
+    if firestore_db is None or not uid or not chat_id or not new_title.strip():
+        return False
+    try:
+        get_user_chats_ref(firestore_db, uid).document(chat_id).update(
+            {
+                "title": new_title.strip(),
+                "updated_at": utc_now_iso(),
+            }
+        )
+        return True
+    except Exception as e:
+        st.warning(f"Could not rename chat: {e}")
+        return False
+
+
+def delete_conversation(firestore_db, uid: str, chat_id: str) -> bool:
+    if firestore_db is None or not uid or not chat_id:
+        return False
+    try:
+        get_user_chats_ref(firestore_db, uid).document(chat_id).delete()
+        return True
+    except Exception as e:
+        st.warning(f"Could not delete chat: {e}")
+        return False
+
+
+def start_new_chat():
+    st.session_state.current_chat_id = uuid.uuid4().hex
+    st.session_state.current_chat_title = ""
+    st.session_state.current_chat_created_at = utc_now_iso()
+    st.session_state.messages = []
+    st.session_state.renaming_chat_id = None
+    st.session_state.confirm_delete_chat_id = None
+
+
 # ---------------- Session State Init ----------------
+current_uid = st.session_state.get("user_uid", "")
+if "current_chat_id" not in st.session_state:
+    st.session_state.current_chat_id = uuid.uuid4().hex
+if "current_chat_title" not in st.session_state:
+    st.session_state.current_chat_title = ""
+if "current_chat_created_at" not in st.session_state:
+    st.session_state.current_chat_created_at = utc_now_iso()
 if "messages" not in st.session_state:
     st.session_state.messages = []
-if "chat_history" not in st.session_state:
-    st.session_state.chat_history = {}
-if "saving_chat" not in st.session_state:
-    st.session_state.saving_chat = False
+if "chats_loaded_for_uid" not in st.session_state or st.session_state.chats_loaded_for_uid != current_uid:
+    st.session_state.saved_chats = load_user_chats(db, current_uid)
+    st.session_state.chats_loaded_for_uid = current_uid
+if "renaming_chat_id" not in st.session_state:
+    st.session_state.renaming_chat_id = None
+if "confirm_delete_chat_id" not in st.session_state:
+    st.session_state.confirm_delete_chat_id = None
 if "feedback" not in st.session_state:
     st.session_state.feedback = ""
 if "show_safety" not in st.session_state:
@@ -273,64 +397,141 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
 
-    st.markdown("##### Session Controls")
-    if not st.session_state.saving_chat:
-        if st.button("💾 Save Chat", use_container_width=True, key="sb_save_btn"):
-            st.session_state.saving_chat = True
-            st.rerun()
-    else:
-        new_name = st.text_input("Chat title", placeholder="e.g. Photosynthesis Notes", key="sb_chat_name")
-        c_save, c_cancel = st.columns(2)
-        with c_save:
-            if st.button("✅ Confirm", type="primary", use_container_width=True, key="sb_confirm_save"):
-                if new_name.strip():
-                    st.session_state.chat_history[new_name] = st.session_state.messages.copy()
-                    st.session_state.messages = []
-                    st.session_state.saving_chat = False
-                    st.success(f"Saved as '{new_name}'.")
-                    if db is not None:
-                        try:
-                            timestamp = datetime.datetime.now().isoformat()
-                            doc_ref = db.collection("chats").document()
-                            doc_ref.set(
-                                {
-                                    "user": user_name,
-                                    "chat_name": new_name,
-                                    "timestamp": timestamp,
-                                    "messages": st.session_state.chat_history[new_name],
-                                }
-                            )
-                            st.success("Uploaded to Firestore.")
-                        except Exception as firebase_error:
-                            st.warning(f"Failed to store chat in Firebase: {firebase_error}")
-                    else:
-                        st.info("Saved locally in session (configure Firebase Admin to sync).")
-                else:
-                    st.warning("Please enter a valid chat name.")
-        with c_cancel:
-            if st.button("Cancel", use_container_width=True, key="sb_cancel_save"):
-                st.session_state.saving_chat = False
-                st.rerun()
+    st.markdown(
+        """
+        <style>
+        .kg-chat-item {
+            background: #FFFFFF;
+            border: 1px solid #E2E8F0;
+            border-radius: 12px;
+            padding: 0.6rem 0.75rem;
+            margin-bottom: 0.35rem;
+        }
+        .kg-chat-item.active {
+            background: linear-gradient(135deg, #EEF2FF 0%, #EFF6FF 100%);
+            border-color: #818CF8;
+        }
+        .kg-chat-title {
+            font-size: 0.86rem;
+            font-weight: 600;
+            color: #0F172A;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            margin: 0;
+        }
+        .kg-chat-time {
+            font-size: 0.72rem;
+            color: #64748B;
+            margin-top: 2px;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
-    if st.session_state.messages:
-        if st.button("🗑️ Clear Current Chat", use_container_width=True, key="sb_clear_chat"):
-            st.session_state.messages = []
-            st.rerun()
+    if st.button("＋ New Chat", type="primary", use_container_width=True, key="sb_new_chat"):
+        start_new_chat()
+        st.rerun()
 
+    st.caption("✓ Conversations auto-save to Cloud Firestore")
     st.markdown("---")
     st.markdown("##### 📚 Previous Chats")
-    if not st.session_state.chat_history:
-        st.caption("No saved chats yet. Save a conversation to view it here.")
+
+    saved_chats = st.session_state.get("saved_chats", [])
+    if not saved_chats:
+        st.caption("No conversations yet. Send a message to start saving automatically.")
     else:
-        for name, history in reversed(st.session_state.chat_history.items()):
-            with st.expander(f"🗂 {name}"):
-                for msg in history:
-                    icon = "👤" if msg["role"] == "user" else "✦"
-                    st.markdown(f"**{icon} {msg['role'].title()}:** {msg['content']}")
+        for chat_item in saved_chats:
+            cid = chat_item["id"]
+            ctitle = chat_item["title"]
+            ctime = format_timestamp(chat_item.get("updated_at", ""))
+            is_active = cid == st.session_state.current_chat_id
+            active_cls = "active" if is_active else ""
+
+            st.markdown(
+                f"""
+                <div class="kg-chat-item {active_cls}">
+                    <p class="kg-chat-title" title="{ctitle}">{"● " if is_active else ""}{ctitle}</p>
+                    <div class="kg-chat-time">{ctime}</div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            a_open, a_rename, a_del = st.columns([1.4, 1, 1])
+            with a_open:
+                if st.button("Open", key=f"open_{cid}", use_container_width=True):
+                    st.session_state.current_chat_id = cid
+                    st.session_state.current_chat_title = ctitle
+                    st.session_state.current_chat_created_at = chat_item.get("created_at", utc_now_iso())
+                    st.session_state.messages = list(chat_item.get("messages", []))
+                    st.session_state.renaming_chat_id = None
+                    st.session_state.confirm_delete_chat_id = None
+                    st.rerun()
+            with a_rename:
+                if st.button("✏️", key=f"rename_btn_{cid}", help="Rename chat", use_container_width=True):
+                    st.session_state.renaming_chat_id = cid if st.session_state.renaming_chat_id != cid else None
+                    st.session_state.confirm_delete_chat_id = None
+                    st.rerun()
+            with a_del:
+                if st.button("🗑️", key=f"del_btn_{cid}", help="Delete chat", use_container_width=True):
+                    st.session_state.confirm_delete_chat_id = cid if st.session_state.confirm_delete_chat_id != cid else None
+                    st.session_state.renaming_chat_id = None
+                    st.rerun()
+
+            if st.session_state.renaming_chat_id == cid:
+                new_title = st.text_input("New title", value=ctitle, key=f"rename_input_{cid}", label_visibility="collapsed")
+                r_save, r_cancel = st.columns(2)
+                with r_save:
+                    if st.button("Save", type="primary", key=f"rename_save_{cid}", use_container_width=True):
+                        if new_title.strip():
+                            if rename_conversation(db, current_uid, cid, new_title.strip()):
+                                if st.session_state.current_chat_id == cid:
+                                    st.session_state.current_chat_title = new_title.strip()
+                                st.session_state.saved_chats = load_user_chats(db, current_uid)
+                                st.session_state.renaming_chat_id = None
+                                st.rerun()
+                        else:
+                            st.warning("Title cannot be empty.")
+                with r_cancel:
+                    if st.button("Cancel", key=f"rename_cancel_{cid}", use_container_width=True):
+                        st.session_state.renaming_chat_id = None
+                        st.rerun()
+
+            if st.session_state.confirm_delete_chat_id == cid:
+                st.warning("Delete this conversation permanently?")
+                d_yes, d_no = st.columns(2)
+                with d_yes:
+                    if st.button("Confirm", type="primary", key=f"del_confirm_{cid}", use_container_width=True):
+                        if delete_conversation(db, current_uid, cid):
+                            if st.session_state.current_chat_id == cid:
+                                start_new_chat()
+                            st.session_state.saved_chats = load_user_chats(db, current_uid)
+                            st.session_state.confirm_delete_chat_id = None
+                            st.rerun()
+                with d_no:
+                    if st.button("Cancel", key=f"del_cancel_{cid}", use_container_width=True):
+                        st.session_state.confirm_delete_chat_id = None
+                        st.rerun()
 
     st.markdown("---")
     if st.button("Sign Out", use_container_width=True, key="sb_logout"):
-        for k in ["user_uid", "user_name", "user_email", "messages", "chat_history", "flashcards", "feedback"]:
+        for k in [
+            "user_uid",
+            "user_name",
+            "user_email",
+            "messages",
+            "saved_chats",
+            "chats_loaded_for_uid",
+            "current_chat_id",
+            "current_chat_title",
+            "current_chat_created_at",
+            "renaming_chat_id",
+            "confirm_delete_chat_id",
+            "flashcards",
+            "feedback",
+        ]:
             st.session_state.pop(k, None)
         st.switch_page("Home.py")
 
@@ -436,9 +637,23 @@ else:
 # ---------------- Chat Input ----------------
 prompt = st.chat_input("Ask KnowledgeGPT anything...")
 if prompt:
+    user_msg = {"role": "user", "content": prompt, "timestamp": utc_now_iso()}
     with st.chat_message("user", avatar="👤"):
         st.markdown(f'<div class="kg-bubble-user">{prompt}</div>', unsafe_allow_html=True)
-    st.session_state.messages.append({"role": "user", "content": prompt})
+    st.session_state.messages.append(user_msg)
+
+    if not st.session_state.current_chat_title:
+        st.session_state.current_chat_title = generate_chat_title(prompt)
+
+    # Auto-save immediately after the user sends a message
+    save_conversation(
+        db,
+        current_uid,
+        st.session_state.current_chat_id,
+        st.session_state.current_chat_title,
+        st.session_state.messages,
+        st.session_state.current_chat_created_at,
+    )
 
     with st.chat_message("assistant", avatar="✨"):
         placeholder = st.empty()
@@ -461,7 +676,20 @@ if prompt:
                     result = f"⚠️ Error: {str(e)}"
 
         placeholder.markdown(f'<div class="kg-bubble-ai">{result}</div>', unsafe_allow_html=True)
-        st.session_state.messages.append({"role": "assistant", "content": result})
+        assistant_msg = {"role": "assistant", "content": result, "timestamp": utc_now_iso()}
+        st.session_state.messages.append(assistant_msg)
+
+    # Auto-save immediately after the AI response
+    save_conversation(
+        db,
+        current_uid,
+        st.session_state.current_chat_id,
+        st.session_state.current_chat_title,
+        st.session_state.messages,
+        st.session_state.current_chat_created_at,
+    )
+    st.session_state.saved_chats = load_user_chats(db, current_uid)
+    st.rerun()
 
 # ---------------- Collapsible Features ----------------
 st.markdown("---")

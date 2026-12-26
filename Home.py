@@ -157,7 +157,7 @@ st.markdown(
 # Hero CTA Buttons
 cta1, cta2, cta3 = st.columns([1.45, 1.3, 5.25])
 with cta1:
-    if st.button("Get Started Free →", type="primary", use_container_width=True, key="hero_get_started"):
+    if st.button("Get Started →", type="primary", use_container_width=True, key="hero_get_started"):
         st.switch_page("pages/1_🆕_Signup.py")
 with cta2:
     if st.button("Sign In", use_container_width=True, key="hero_sign_in"):
