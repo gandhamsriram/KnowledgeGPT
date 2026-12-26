@@ -1,0 +1,24 @@
+# Secrets and credentials
+.env
+.streamlit/.env
+.streamlit/secrets.toml
+credentials/
+*-firebase-adminsdk-*.json
+service-account*.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Streamlit
+.streamlit/cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
