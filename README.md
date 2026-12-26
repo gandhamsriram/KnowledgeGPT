@@ -4,6 +4,7 @@
 
 KnowledgeGPT is a modern, light-themed AI SaaS learning workspace built with **Streamlit**, **Google Gemini**, **Firebase**, and **Hugging Face**. It combines multi-turn AI conversations, interactive flashcards, local text summarization, responsible AI safety analysis, and cloud-synced chat history in one clean interface.
 
+- **Live Demo:** [https://knowledgegpt49.streamlit.app/](https://knowledgegpt49.streamlit.app/)
 - **GitHub Repository:** https://github.com/gandhamsriram/KnowledgeGPT
 
 ---
