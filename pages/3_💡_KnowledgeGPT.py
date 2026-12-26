@@ -7,12 +7,19 @@ from pathlib import Path
 from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
 import datetime
 import uuid
-from firebase_admin import credentials, firestore
+from firebase_admin import firestore
 from ui_theme import inject_global_css, render_brand, render_footer
+from auth_session import (
+    get_firestore_db,
+    restore_session_from_cookie,
+    revoke_persistent_session,
+    flush_pending_cookie_actions,
+)
 
 # ---------------- Page Settings (must be first Streamlit command) ----------------
 st.set_page_config(page_title="Workspace — KnowledgeGPT", page_icon="💡", layout="wide")
 inject_global_css()
+flush_pending_cookie_actions()
 
 
 def is_placeholder(value):
@@ -22,7 +29,8 @@ def is_placeholder(value):
     return not cleaned or cleaned == "..." or cleaned.startswith("YOUR_")
 
 
-if "user_uid" not in st.session_state:
+# Restore authenticated session from signed cookie + Firestore on browser refresh (Ctrl+R)
+if not restore_session_from_cookie():
     render_brand("AI Learning Workspace")
     st.markdown("<div style='height:1rem;'></div>", unsafe_allow_html=True)
     st.warning("Please sign in to access your KnowledgeGPT workspace.")
@@ -34,42 +42,7 @@ if "user_uid" not in st.session_state:
     st.stop()
 
 
-@st.cache_resource
-def init_firebase():
-    import firebase_admin
-
-    if not firebase_admin._apps:
-        cred = None
-        if "firebase_admin" in st.secrets:
-            admin_secrets = dict(st.secrets["firebase_admin"])
-            if not any(is_placeholder(admin_secrets.get(k, "")) for k in ["project_id", "private_key", "client_email"]):
-                try:
-                    cred = credentials.Certificate(admin_secrets)
-                except Exception as e:
-                    st.warning(f"Firebase Admin secrets init failed: {e}")
-
-        if cred is None:
-            cred_dir = Path(__file__).resolve().parent.parent / "credentials"
-            if cred_dir.is_dir():
-                json_files = sorted(cred_dir.glob("*.json"))
-                if json_files:
-                    try:
-                        cred = credentials.Certificate(str(json_files[0]))
-                    except Exception as e:
-                        st.warning(f"Firebase Admin JSON init failed: {e}")
-
-        if cred is None:
-            return None
-
-        try:
-            firebase_admin.initialize_app(cred)
-        except Exception as e:
-            st.warning(f"Firebase Admin init skipped: {e}")
-            return None
-    return firestore.client()
-
-
-db = init_firebase()
+db = get_firestore_db()
 
 
 # ---------------- Configure Gemini ----------------
@@ -124,7 +97,18 @@ def get_user_chats_ref(firestore_db, uid: str):
     return firestore_db.collection("users").document(uid).collection("chats")
 
 
-def save_conversation(firestore_db, uid: str, chat_id: str, title: str, messages: list, created_at: str):
+def save_conversation(
+    firestore_db,
+    uid: str,
+    chat_id: str,
+    title: str,
+    messages: list,
+    created_at: str,
+    flashcard_sets: list | None = None,
+    safety_analyses: list | None = None,
+    feedback_entries: list | None = None,
+    summaries: list | None = None,
+):
     if firestore_db is None or not uid or not chat_id:
         return False
     now_iso = utc_now_iso()
@@ -135,12 +119,37 @@ def save_conversation(firestore_db, uid: str, chat_id: str, title: str, messages
                 "created_at": created_at or now_iso,
                 "updated_at": now_iso,
                 "messages": messages,
+                "flashcard_sets": flashcard_sets if flashcard_sets is not None else [],
+                "safety_analyses": safety_analyses if safety_analyses is not None else [],
+                "feedback_entries": feedback_entries if feedback_entries is not None else [],
+                "summaries": summaries if summaries is not None else [],
             }
         )
         return True
     except Exception as e:
         st.warning(f"Could not sync conversation to Firestore: {e}")
         return False
+
+
+def persist_current_conversation(firestore_db, uid: str, fallback_title: str = "New Conversation"):
+    """Save the active conversation (messages + all AI tool outputs) to Firestore."""
+    if not st.session_state.current_chat_title:
+        st.session_state.current_chat_title = fallback_title
+    saved = save_conversation(
+        firestore_db,
+        uid,
+        st.session_state.current_chat_id,
+        st.session_state.current_chat_title,
+        st.session_state.messages,
+        st.session_state.current_chat_created_at,
+        flashcard_sets=st.session_state.flashcard_sets,
+        safety_analyses=st.session_state.safety_analyses,
+        feedback_entries=st.session_state.feedback_entries,
+        summaries=st.session_state.summaries,
+    )
+    if saved:
+        st.session_state.saved_chats = load_user_chats(firestore_db, uid)
+    return saved
 
 
 def load_user_chats(firestore_db, uid: str) -> list[dict]:
@@ -162,6 +171,10 @@ def load_user_chats(firestore_db, uid: str) -> list[dict]:
                     "created_at": data.get("created_at", ""),
                     "updated_at": data.get("updated_at", ""),
                     "messages": data.get("messages", []),
+                    "flashcard_sets": data.get("flashcard_sets", []),
+                    "safety_analyses": data.get("safety_analyses", []),
+                    "feedback_entries": data.get("feedback_entries", []),
+                    "summaries": data.get("summaries", []),
                 }
             )
         return chats
@@ -202,6 +215,14 @@ def start_new_chat():
     st.session_state.current_chat_title = ""
     st.session_state.current_chat_created_at = utc_now_iso()
     st.session_state.messages = []
+    st.session_state.flashcard_sets = []
+    st.session_state.active_flash_set_index = 0
+    st.session_state.flashcards = []
+    st.session_state.flash_index = 0
+    st.session_state.safety_analyses = []
+    st.session_state.feedback_entries = []
+    st.session_state.feedback = ""
+    st.session_state.summaries = []
     st.session_state.renaming_chat_id = None
     st.session_state.confirm_delete_chat_id = None
 
@@ -216,6 +237,16 @@ if "current_chat_created_at" not in st.session_state:
     st.session_state.current_chat_created_at = utc_now_iso()
 if "messages" not in st.session_state:
     st.session_state.messages = []
+if "flashcard_sets" not in st.session_state:
+    st.session_state.flashcard_sets = []
+if "active_flash_set_index" not in st.session_state:
+    st.session_state.active_flash_set_index = 0
+if "safety_analyses" not in st.session_state:
+    st.session_state.safety_analyses = []
+if "feedback_entries" not in st.session_state:
+    st.session_state.feedback_entries = []
+if "summaries" not in st.session_state:
+    st.session_state.summaries = []
 if "chats_loaded_for_uid" not in st.session_state or st.session_state.chats_loaded_for_uid != current_uid:
     st.session_state.saved_chats = load_user_chats(db, current_uid)
     st.session_state.chats_loaded_for_uid = current_uid
@@ -466,6 +497,38 @@ with st.sidebar:
                     st.session_state.current_chat_title = ctitle
                     st.session_state.current_chat_created_at = chat_item.get("created_at", utc_now_iso())
                     st.session_state.messages = list(chat_item.get("messages", []))
+                    # Restore all AI tool outputs saved in this conversation
+                    loaded_fc_sets = list(chat_item.get("flashcard_sets", []))
+                    st.session_state.flashcard_sets = loaded_fc_sets
+                    if loaded_fc_sets:
+                        st.session_state.active_flash_set_index = len(loaded_fc_sets) - 1
+                        latest_cards = loaded_fc_sets[-1].get("cards", [])
+                        st.session_state.flashcards = [(c["q"], c["a"]) for c in latest_cards]
+                        st.session_state.flash_index = 0
+                        st.session_state.show_flashcard_maker = True
+                    else:
+                        st.session_state.active_flash_set_index = 0
+                        st.session_state.flashcards = []
+                        st.session_state.flash_index = 0
+                        st.session_state.show_flashcard_maker = False
+
+                    loaded_safety = list(chat_item.get("safety_analyses", []))
+                    st.session_state.safety_analyses = loaded_safety
+                    if loaded_safety:
+                        st.session_state.last_safety_score = loaded_safety[-1].get("safe_percent", 100)
+                        st.session_state.show_safety = True
+                    else:
+                        st.session_state.show_safety = False
+
+                    loaded_feedback = list(chat_item.get("feedback_entries", []))
+                    st.session_state.feedback_entries = loaded_feedback
+                    st.session_state.feedback = loaded_feedback[-1].get("text", "") if loaded_feedback else ""
+                    st.session_state.show_feedback = bool(loaded_feedback)
+
+                    loaded_summaries = list(chat_item.get("summaries", []))
+                    st.session_state.summaries = loaded_summaries
+                    st.session_state.show_summarizer = bool(loaded_summaries)
+
                     st.session_state.renaming_chat_id = None
                     st.session_state.confirm_delete_chat_id = None
                     st.rerun()
@@ -517,23 +580,8 @@ with st.sidebar:
 
     st.markdown("---")
     if st.button("Sign Out", use_container_width=True, key="sb_logout"):
-        for k in [
-            "user_uid",
-            "user_name",
-            "user_email",
-            "messages",
-            "saved_chats",
-            "chats_loaded_for_uid",
-            "current_chat_id",
-            "current_chat_title",
-            "current_chat_created_at",
-            "renaming_chat_id",
-            "confirm_delete_chat_id",
-            "flashcards",
-            "feedback",
-        ]:
-            st.session_state.pop(k, None)
-        st.switch_page("Home.py")
+        revoke_persistent_session()
+        st.switch_page("pages/2_🔐_Login.py")
 
 # ---------------- Header ----------------
 gemini_dot = "kg-dot-ok" if model is not None else "kg-dot-warn"
@@ -646,14 +694,7 @@ if prompt:
         st.session_state.current_chat_title = generate_chat_title(prompt)
 
     # Auto-save immediately after the user sends a message
-    save_conversation(
-        db,
-        current_uid,
-        st.session_state.current_chat_id,
-        st.session_state.current_chat_title,
-        st.session_state.messages,
-        st.session_state.current_chat_created_at,
-    )
+    persist_current_conversation(db, current_uid, fallback_title=generate_chat_title(prompt))
 
     with st.chat_message("assistant", avatar="✨"):
         placeholder = st.empty()
@@ -680,15 +721,7 @@ if prompt:
         st.session_state.messages.append(assistant_msg)
 
     # Auto-save immediately after the AI response
-    save_conversation(
-        db,
-        current_uid,
-        st.session_state.current_chat_id,
-        st.session_state.current_chat_title,
-        st.session_state.messages,
-        st.session_state.current_chat_created_at,
-    )
-    st.session_state.saved_chats = load_user_chats(db, current_uid)
+    persist_current_conversation(db, current_uid, fallback_title=generate_chat_title(prompt))
     st.rerun()
 
 # ---------------- Collapsible Features ----------------
@@ -696,13 +729,15 @@ st.markdown("---")
 st.markdown("### 🧰 AI Learning Tools")
 
 # --- FLASHCARD MAKER ---
-if st.button("📘 Flashcard Maker", use_container_width=True):
+fc_count = len(st.session_state.flashcard_sets)
+fc_label = f"📘 Flashcard Maker ({fc_count} saved)" if fc_count else "📘 Flashcard Maker"
+if st.button(fc_label, use_container_width=True):
     st.session_state.show_flashcard_maker = not st.session_state.show_flashcard_maker
 
 if st.session_state.show_flashcard_maker:
     with st.container(border=True):
         st.subheader("🎓 Generate Flashcards for Any Topic")
-        st.caption("Create 10 clear Q&A flashcards powered by Google Gemini.")
+        st.caption("Create 10 clear Q&A flashcards powered by Google Gemini. All generated sets are auto-saved to this chat.")
 
         def generate_flashcards(topic):
             if model is None:
@@ -735,36 +770,83 @@ A: <Short, clear definition or answer>"""
             topic_input = st.text_input("Enter a topic", placeholder="e.g. Photosynthesis")
             submitted = st.form_submit_button("Generate Flashcards", type="primary")
             if submitted and topic_input.strip():
+                topic_clean = topic_input.strip()
                 with st.spinner("Generating flashcards..."):
-                    st.session_state.flashcards = generate_flashcards(topic_input.strip())
+                    new_cards = generate_flashcards(topic_clean)
+                if new_cards:
+                    new_set = {
+                        "topic": topic_clean,
+                        "cards": [{"q": q, "a": a} for q, a in new_cards],
+                        "timestamp": utc_now_iso(),
+                    }
+                    st.session_state.flashcard_sets.append(new_set)
+                    st.session_state.active_flash_set_index = len(st.session_state.flashcard_sets) - 1
+                    st.session_state.flashcards = new_cards
                     st.session_state.flash_index = 0
+                    persist_current_conversation(
+                        db,
+                        current_uid,
+                        fallback_title=generate_chat_title(f"Flashcards: {topic_clean}"),
+                    )
+                    st.success(f"Saved {len(new_cards)} flashcards for '{topic_clean}'.")
 
-        if st.session_state.flashcards:
-            q, a = st.session_state.flashcards[st.session_state.flash_index]
-            total = len(st.session_state.flashcards)
-            st.markdown(
-                f"""
-                <div class="kg-flashcard">
-                    <div class="kg-pill" style="margin-bottom:0.9rem;">🃏 Flashcard {st.session_state.flash_index + 1} of {total}</div>
-                    <p style="font-size:1.1rem;color:#0F172A;margin-bottom:0.7rem;"><strong>Q:</strong> {q}</p>
-                    <p style="font-size:1rem;color:#334155;margin:0;padding-top:0.7rem;border-top:1px solid #E2E8F0;"><strong>A:</strong> {a}</p>
-                </div>
-                """,
-                unsafe_allow_html=True,
+        # Display saved flashcard sets (allows switching between multiple sets without calling Gemini again)
+        if st.session_state.flashcard_sets:
+            set_labels = [
+                f"{idx + 1}. {fs['topic']} ({len(fs.get('cards', []))} cards · {format_timestamp(fs.get('timestamp', ''))})"
+                for idx, fs in enumerate(st.session_state.flashcard_sets)
+            ]
+            current_set_idx = min(st.session_state.active_flash_set_index, len(set_labels) - 1)
+            selected_set_idx = st.selectbox(
+                "Saved flashcard sets in this chat",
+                options=list(range(len(set_labels))),
+                format_func=lambda i: set_labels[i],
+                index=current_set_idx,
+                key="fc_set_selector",
             )
+            if selected_set_idx != st.session_state.active_flash_set_index:
+                st.session_state.active_flash_set_index = selected_set_idx
+                selected_cards = st.session_state.flashcard_sets[selected_set_idx].get("cards", [])
+                st.session_state.flashcards = [(c["q"], c["a"]) for c in selected_cards]
+                st.session_state.flash_index = 0
 
-            col1, col2, col3, col4 = st.columns([2, 1.2, 1.2, 2])
-            with col2:
-                if st.button("← Previous", use_container_width=True):
-                    st.session_state.flash_index = (st.session_state.flash_index - 1) % total
-                    st.rerun()
-            with col3:
-                if st.button("Next →", type="primary", use_container_width=True):
-                    st.session_state.flash_index = (st.session_state.flash_index + 1) % total
-                    st.rerun()
+            active_set = st.session_state.flashcard_sets[selected_set_idx]
+            active_cards = [(c["q"], c["a"]) for c in active_set.get("cards", [])]
+            if active_cards:
+                st.session_state.flashcards = active_cards
+                safe_idx = st.session_state.flash_index % len(active_cards)
+                st.session_state.flash_index = safe_idx
+                q, a = active_cards[safe_idx]
+                total = len(active_cards)
+                st.markdown(
+                    f"""
+                    <div class="kg-flashcard">
+                        <div class="kg-pill" style="margin-bottom:0.9rem;">🃏 {active_set['topic']} · Card {safe_idx + 1} of {total}</div>
+                        <p style="font-size:1.1rem;color:#0F172A;margin-bottom:0.7rem;"><strong>Q:</strong> {q}</p>
+                        <p style="font-size:1rem;color:#334155;margin:0;padding-top:0.7rem;border-top:1px solid #E2E8F0;"><strong>A:</strong> {a}</p>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+                col1, col2, col3, col4 = st.columns([2, 1.2, 1.2, 2])
+                with col2:
+                    if st.button("← Previous", use_container_width=True, key="fc_prev"):
+                        st.session_state.flash_index = (safe_idx - 1) % total
+                        st.rerun()
+                with col3:
+                    if st.button("Next →", type="primary", use_container_width=True, key="fc_next"):
+                        st.session_state.flash_index = (safe_idx + 1) % total
+                        st.rerun()
+
+                with st.expander(f"View all {total} cards for '{active_set['topic']}'"):
+                    for i, (cq, ca) in enumerate(active_cards, 1):
+                        st.markdown(f"**{i}. Q:** {cq}  \n**A:** {ca}")
 
 # --- SAFETY ANALYSIS ---
-if st.button("🛡️ Safety Analysis", use_container_width=True):
+sa_count = len(st.session_state.safety_analyses)
+sa_label = f"🛡️ Safety Analysis ({sa_count} saved)" if sa_count else "🛡️ Safety Analysis"
+if st.button(sa_label, use_container_width=True):
     st.session_state.show_safety = not st.session_state.show_safety
 
 if st.session_state.show_safety:
@@ -792,35 +874,69 @@ if st.session_state.show_safety:
         unsafe_allow_html=True,
     )
 
+    if st.button("Save Safety Snapshot to Chat", key="save_safety_btn"):
+        st.session_state.safety_analyses.append(
+            {
+                "safe_percent": safe,
+                "unsafe_percent": unsafe,
+                "message_count": len(st.session_state.messages),
+                "timestamp": utc_now_iso(),
+            }
+        )
+        persist_current_conversation(db, current_uid, fallback_title="Safety Analysis")
+        st.success("Safety Analysis saved to this conversation.")
+
     if safe < 40:
         st.warning("⚠️ Chat safety dropped below 40%. Please pause and contact someone nearby.")
 
+    if st.session_state.safety_analyses:
+        with st.expander(f"Saved Safety Analyses ({len(st.session_state.safety_analyses)})"):
+            for idx, sa in enumerate(reversed(st.session_state.safety_analyses), 1):
+                st.markdown(
+                    f"**#{idx}** · **{sa.get('safe_percent', 100)}% safe** "
+                    f"({sa.get('message_count', 0)} messages) · {format_timestamp(sa.get('timestamp', ''))}"
+                )
+
 # --- FEEDBACK SUMMARY ---
-if st.button("💬 Feedback Summary", use_container_width=True):
+fb_count = len(st.session_state.feedback_entries)
+fb_label = f"💬 Feedback Summary ({fb_count} saved)" if fb_count else "💬 Feedback Summary"
+if st.button(fb_label, use_container_width=True):
     st.session_state.show_feedback = not st.session_state.show_feedback
 
 if st.session_state.show_feedback:
     with st.container(border=True):
         with st.form("feedback_form"):
             st.subheader("🗣️ Share Feedback About This Chat")
-            st.caption("Help refine your learning workflow by logging quick reflections.")
+            st.caption("Help refine your learning workflow. All feedback entries are auto-saved to this chat.")
             feedback_text = st.text_area("Your feedback here...", value=st.session_state.feedback, height=120)
             submit_feedback = st.form_submit_button("Submit", type="primary")
             if submit_feedback:
                 if feedback_text.strip():
-                    st.session_state.feedback = feedback_text.strip()
-                    st.success("✅ Feedback saved.")
+                    clean_fb = feedback_text.strip()
+                    st.session_state.feedback = clean_fb
+                    st.session_state.feedback_entries.append(
+                        {"text": clean_fb, "timestamp": utc_now_iso()}
+                    )
+                    persist_current_conversation(db, current_uid, fallback_title="Feedback Summary")
+                    st.success("✅ Feedback saved to Firestore.")
                 else:
                     st.warning("Please enter some feedback.")
 
+        if st.session_state.feedback_entries:
+            with st.expander(f"Saved Feedback ({len(st.session_state.feedback_entries)})"):
+                for entry in reversed(st.session_state.feedback_entries):
+                    st.markdown(f"- {entry.get('text', '')}  \n  *{format_timestamp(entry.get('timestamp', ''))}*")
+
 # --- TEXT SUMMARIZER (Hugging Face) ---
-if st.button("📄 Text Summarizer", use_container_width=True):
+sum_count = len(st.session_state.summaries)
+sum_label = f"📄 Text Summarizer ({sum_count} saved)" if sum_count else "📄 Text Summarizer"
+if st.button(sum_label, use_container_width=True):
     st.session_state.show_summarizer = not st.session_state.show_summarizer
 
 if st.session_state.show_summarizer:
     with st.container(border=True):
         st.subheader("📚 Summarize Long Text with Falconsai Model")
-        st.caption("Runs locally using Hugging Face `Falconsai/text_summarization`.")
+        st.caption("Runs locally using Hugging Face `Falconsai/text_summarization`. Summaries are auto-saved to this chat.")
         with st.form("summarization_form"):
             input_text = st.text_area("Paste or type content to summarize:", height=220)
             submitted = st.form_submit_button("📝 Summarize", type="primary")
@@ -841,7 +957,19 @@ if st.session_state.show_summarizer:
                             do_sample=False,
                         )
                         summary_text = tokenizer.decode(output_ids[0], skip_special_tokens=True)
-                        st.success("✅ Summary generated:")
+                        st.session_state.summaries.append(
+                            {
+                                "input_text": input_text.strip(),
+                                "summary_text": summary_text,
+                                "timestamp": utc_now_iso(),
+                            }
+                        )
+                        persist_current_conversation(
+                            db,
+                            current_uid,
+                            fallback_title=generate_chat_title(f"Summary: {input_text.strip()}"),
+                        )
+                        st.success("✅ Summary generated and saved:")
                         st.markdown(
                             f"""
                             <div class="kg-flashcard" style="padding:1.25rem 1.4rem;">
@@ -853,5 +981,22 @@ if st.session_state.show_summarizer:
                         )
                     except Exception as e:
                         st.error(f"Error generating summary: {e}")
+
+        if st.session_state.summaries:
+            with st.expander(f"Saved Summaries ({len(st.session_state.summaries)})"):
+                for idx, item in enumerate(reversed(st.session_state.summaries), 1):
+                    st.markdown(f"**Summary #{idx}** · *{format_timestamp(item.get('timestamp', ''))}*")
+                    st.markdown(
+                        f"""
+                        <div class="kg-flashcard" style="padding:1rem 1.2rem;margin:0.4rem 0 0.8rem 0;">
+                            <div style="font-size:0.76rem;font-weight:700;color:#4F46E5;text-transform:uppercase;margin-bottom:0.3rem;">Summary Output</div>
+                            <p style="color:#0F172A;font-size:0.94rem;line-height:1.6;margin:0;">{item.get('summary_text', '')}</p>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+                    orig_preview = item.get("input_text", "")
+                    if orig_preview:
+                        st.caption(f"Original text: {orig_preview[:180]}{'…' if len(orig_preview) > 180 else ''}")
 
 render_footer()

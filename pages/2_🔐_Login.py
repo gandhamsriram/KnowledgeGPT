@@ -1,9 +1,14 @@
 import streamlit as st
 import pyrebase
 from ui_theme import inject_global_css, render_brand, render_footer
+from auth_session import create_persistent_session, restore_session_from_cookie, flush_pending_cookie_actions
 
 st.set_page_config(page_title="Sign In — KnowledgeGPT", page_icon="🔐", layout="centered")
 inject_global_css()
+flush_pending_cookie_actions()
+
+if restore_session_from_cookie():
+    st.switch_page("pages/3_💡_KnowledgeGPT.py")
 
 REQUIRED_FIREBASE_KEYS = [
     "apiKey",
@@ -90,9 +95,8 @@ with st.container(border=True):
                     user_data = db.child("users").child(uid).get(id_token).val() or {}
                     name = user_data.get("name", "User")
 
-                    st.session_state["user_uid"] = uid
-                    st.session_state["user_name"] = name
-                    st.session_state["user_email"] = email.strip()
+                    # Persist signed session in Firestore + browser cookie
+                    create_persistent_session(uid, name, email.strip())
 
                 st.success(f"Welcome back, {name}!")
                 st.switch_page("pages/3_💡_KnowledgeGPT.py")
